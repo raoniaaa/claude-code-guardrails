@@ -130,6 +130,7 @@ def _default_state():
         "max_unique_files": DEFAULT_MAX_UNIQUE_FILES,
         "verify_passed": False,
         "verify_required": False,
+        "pre_existing_files": [],
     }
 
 
@@ -154,7 +155,8 @@ def _get_max_unique_files():
 
 
 def _track_file(fp):
-    """记录修改的文件路径（去重）。返回 (ok, unique_count, limit)。"""
+    """记录修改的文件路径（去重），排除 analyze_impact 之前已有的改动。
+    返回 (ok, unique_count, limit)。"""
     state = _load_state()
     files = state.get("modified_files", [])
     abs_fp = str(pathlib.Path(fp).resolve())
@@ -164,7 +166,17 @@ def _track_file(fp):
     limit = _get_max_unique_files()
     state["max_unique_files"] = limit
     _save_state(state)
-    return len(files) < limit, len(files), limit
+
+    # 排除 analyze_impact 快照时已有的改动，只计本轮新改的文件
+    pre_existing = set()
+    for pf in state.get("pre_existing_files", []):
+        try:
+            pre_existing.add(str(pathlib.Path(pf).resolve()))
+        except (OSError, ValueError):
+            pre_existing.add(pf)
+    new_files = [f for f in files if f not in pre_existing]
+
+    return len(new_files) < limit, len(new_files), limit
 
 
 def _block(msg):

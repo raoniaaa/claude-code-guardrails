@@ -571,13 +571,14 @@ def _has_module(name, root):
 DEFAULT_MAX_UNIQUE_FILES = 3
 
 
-def _reset_session_state(max_unique_files=DEFAULT_MAX_UNIQUE_FILES):
-    """analyze_impact 调用时重置 session state：清空文件计数。"""
+def _reset_session_state(max_unique_files=DEFAULT_MAX_UNIQUE_FILES, pre_existing_files=None):
+    """analyze_impact 调用时重置 session state：清空文件计数，记录预存改动。"""
     state = {
         "modified_files": [],
         "max_unique_files": max_unique_files,
         "verify_passed": False,
         "verify_required": False,
+        "pre_existing_files": sorted(pre_existing_files or []),
     }
     SESSION_STATE.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
 
@@ -1143,7 +1144,9 @@ def analyze_impact(requirement: str, entry_file: str, repo_root: str = ".") -> s
     }
     IMPACT_CACHE.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
     # MCP server 自己重置 session state（hook 不对 MCP 工具触发）
-    _reset_session_state(layer_plan["max_unique_files"])
+    # 记录快照时已有的改动，hook 计数时排除这些文件
+    pre_existing = set(f for f in staged_at_snapshot + unstaged_at_snapshot if f.strip())
+    _reset_session_state(layer_plan["max_unique_files"], pre_existing_files=pre_existing)
     return json.dumps(result, ensure_ascii=False, indent=2)
 
 
@@ -1218,27 +1221,35 @@ def verify_chain(repo_root: str = ".") -> str:
     snapshot = cache.get("git_snapshot", {})
     snap_staged = set(snapshot.get("staged_files", []))
     snap_unstaged = set(snapshot.get("unstaged_files", []))
-
-    cur_staged = [f for f in _run(["git", "diff", "--cached", "--name-only"], cwd=root).splitlines() if f.strip()]
-    cur_unstaged = [f for f in _run(["git", "diff", "--name-only"], cwd=root).splitlines() if f.strip()]
-
-    if cur_staged:
-        new_staged = [f for f in cur_staged if f not in snap_staged]
-        new_unstaged = [f for f in cur_unstaged if f not in snap_unstaged]
-        changed = new_staged + new_unstaged
-        diff_flag = ["--cached"] if new_staged else []
-    else:
-        changed = [f for f in cur_unstaged if f not in snap_unstaged]
-        diff_flag = []
-
     snap_head = snapshot.get("head_commit", "")
-    diff_base = [snap_head] if snap_head and diff_flag else []
 
-    diff_stat_text = _run(["git", "diff"] + diff_base + diff_flag + ["--numstat"], cwd=root)
-    diff_full = _run(["git", "diff"] + diff_base + diff_flag + ["-U0"], cwd=root)
-    diff_summary = _run(["git", "diff"] + diff_base + diff_flag + ["--stat"], cwd=root)
-    line_stats = _diff_line_stats(diff_stat_text)
-    changed_funcs = _diff_changed_functions(diff_full)
+    cur_staged = set(f for f in _run(["git", "diff", "--cached", "--name-only"], cwd=root).splitlines() if f.strip())
+    cur_unstaged = set(f for f in _run(["git", "diff", "--name-only"], cwd=root).splitlines() if f.strip())
+
+    # 核心：只算本次任务新产生的变更（当前 diff 减去快照时的已有改动）
+    new_staged = cur_staged - snap_staged
+    new_unstaged = cur_unstaged - snap_unstaged
+    changed = sorted(new_staged | new_unstaged)
+
+    # 用快照 HEAD 对比，只拿本次新变更的 diff 内容
+    diff_base = [snap_head] if snap_head else []
+    diff_stat_text = _run(["git", "diff"] + diff_base + ["--numstat"], cwd=root)
+    diff_full = _run(["git", "diff"] + diff_base + ["-U0"], cwd=root)
+    diff_summary = _run(["git", "diff"] + diff_base + ["--stat"], cwd=root)
+
+    # 过滤：只保留本次新变更文件的 diff 信息
+    changed_set = set(changed)
+    line_stats = {f: s for f, s in _diff_line_stats(diff_stat_text).items() if f in changed_set}
+    changed_funcs = {f: funcs for f, funcs in _diff_changed_functions(diff_full).items() if f in changed_set}
+    diff_summary_lines = []
+    keep = False
+    for line in diff_summary.splitlines():
+        if line.startswith(" ") and line.strip():
+            file_part = line.strip().split("|")[0].strip()
+            keep = file_part in changed_set
+        if keep:
+            diff_summary_lines.append(line)
+    diff_summary = "\n".join(diff_summary_lines)
 
     # ── 复杂度微调 ──
     final_score, score_reasons = _adjust_complexity_with_diff(

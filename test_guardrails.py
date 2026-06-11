@@ -401,6 +401,62 @@ def test_session_state_management(t):
             server.SESSION_STATE = original_state
 
 
+def test_pre_existing_files_not_counted(t):
+    """Test that pre-existing modified files don't count against the file limit."""
+    import check_whitelist as cw
+    original_state_path = cw.STATE
+    with tempfile.TemporaryDirectory() as tmpdir:
+        temp_state = pathlib.Path(tmpdir) / "session_state.json"
+        cw.STATE = temp_state
+        try:
+            # Simulate analyze_impact setting pre-existing files
+            state = {
+                "modified_files": [],
+                "max_unique_files": 3,
+                "verify_passed": False,
+                "verify_required": False,
+                "pre_existing_files": ["/project/logback.xml", "/project/prescription.vue"],
+            }
+            temp_state.write_text(json.dumps(state), encoding="utf-8")
+
+            # Hook tracks a pre-existing file being edited
+            ok, count, limit = cw._track_file("/project/logback.xml")
+            t.assert_eq(count, 0, "Pre-existing file should not count toward limit")
+            t.assert_true(ok, "Pre-existing file edit should not block")
+
+            # Hook tracks a new file
+            ok, count, limit = cw._track_file("/project/DictUtils.java")
+            t.assert_eq(count, 1, "New file should count as 1")
+            t.assert_true(ok, "1 file should be within limit of 3")
+
+            # Track more new files
+            cw._track_file("/project/DictAspect.java")
+            ok, count, limit = cw._track_file("/project/UserService.java")
+            t.assert_eq(count, 3, "3 new files should count as 3")
+            # 3 < 3 is False → blocked
+            t.assert_false(ok, "3 files should hit limit of 3")
+
+        finally:
+            cw.STATE = original_state_path
+
+
+def test_reset_session_state_with_pre_existing(t):
+    """Test that _reset_session_state stores pre-existing files."""
+    original_state = server.SESSION_STATE
+    with tempfile.TemporaryDirectory() as tmpdir:
+        temp_state = pathlib.Path(tmpdir) / "session_state.json"
+        server.SESSION_STATE = temp_state
+        try:
+            pre = {"logback.xml", "prescription.vue"}
+            server._reset_session_state(5, pre_existing_files=pre)
+            state = json.loads(temp_state.read_text(encoding="utf-8"))
+            t.assert_eq(len(state["pre_existing_files"]), 2, "Should store 2 pre-existing files")
+            t.assert_in("logback.xml", state["pre_existing_files"], "Should contain logback.xml")
+            t.assert_in("prescription.vue", state["pre_existing_files"], "Should contain prescription.vue")
+        finally:
+            server.SESSION_STATE = original_state
+
+
 def test_detect_lang(t):
     """Test language detection by file extension."""
     t.assert_eq(server._detect_lang("foo.py"), "python", ".py → python")
@@ -718,6 +774,12 @@ if __name__ == "__main__":
 
     print("Running session state management tests...")
     test_session_state_management(t)
+
+    print("Running pre-existing files exclusion tests...")
+    test_pre_existing_files_not_counted(t)
+
+    print("Running _reset_session_state with pre-existing files tests...")
+    test_reset_session_state_with_pre_existing(t)
 
     print("Running _detect_lang tests...")
     test_detect_lang(t)
